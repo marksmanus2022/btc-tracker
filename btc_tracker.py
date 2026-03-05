@@ -6,11 +6,13 @@ Alerts if 24h move exceeds ALERT_THRESHOLD_PCT.
 """
 
 import os
+import re
 import smtplib
 import requests
+import feedparser
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 GMAIL_USER         = os.environ["GMAIL_USER"]
@@ -24,6 +26,14 @@ COINGECKO_URL = (
     "?localization=false&tickers=false&market_data=true"
     "&community_data=false&developer_data=false"
 )
+
+NEWS_FEEDS = [
+    {"name": "CoinDesk",      "url": "https://feeds.feedburner.com/CoinDesk"},
+    {"name": "CoinTelegraph", "url": "https://cointelegraph.com/rss"},
+    {"name": "Bitcoin Mag",   "url": "https://bitcoinmagazine.com/.rss/full/"},
+]
+NEWS_KEYWORDS = ["bitcoin", "btc", "crypto", "cryptocurrency", "blockchain",
+                 "fed", "inflation", "etf", "halving", "sec", "regulation"]
 
 # ── DATA FETCH ────────────────────────────────────────────────────────────────
 def fetch_btc() -> dict:
@@ -49,6 +59,55 @@ def fetch_btc() -> dict:
         "ath_change_pct": md["ath_change_percentage"]["eur"] or 0.0,
     }
 
+# ── NEWS FETCH ───────────────────────────────────────────────────────────────
+def fetch_news(max_per_feed: int = 3) -> list:
+    """Fetch today's Bitcoin-related headlines from crypto RSS feeds."""
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    articles = []
+
+    for feed_info in NEWS_FEEDS:
+        try:
+            feed = feedparser.parse(feed_info["url"])
+            count = 0
+            for entry in feed.entries:
+                if count >= max_per_feed:
+                    break
+
+                title   = entry.get("title", "").strip()
+                summary = re.sub(r"<[^>]+>", "", entry.get("summary", "")).strip()
+                link    = entry.get("link", "")
+
+                # Check relevance
+                text_lower = (title + " " + summary).lower()
+                if not any(kw in text_lower for kw in NEWS_KEYWORDS):
+                    continue
+
+                # Check recency
+                published = None
+                if hasattr(entry, "published_parsed") and entry.published_parsed:
+                    import time
+                    published = datetime.fromtimestamp(
+                        time.mktime(entry.published_parsed), tz=timezone.utc
+                    )
+                if published and published < cutoff:
+                    continue
+
+                time_str = published.strftime("%d %b %H:%M UTC") if published else "Recent"
+
+                articles.append({
+                    "title":   title,
+                    "summary": summary[:180] + ("…" if len(summary) > 180 else ""),
+                    "source":  feed_info["name"],
+                    "link":    link,
+                    "time":    time_str,
+                })
+                count += 1
+
+        except Exception as e:
+            print(f"  [NEWS] Could not fetch {feed_info['name']}: {e}")
+
+    return articles[:8]
+
 # ── EMAIL HTML ────────────────────────────────────────────────────────────────
 def _fmt_eur(n: float) -> str:
     if n >= 1_000_000_000:
@@ -63,7 +122,38 @@ def _change_style(pct: float) -> tuple[str, str]:
         return "#16a34a", "▲"   # green
     return "#dc2626", "▼"       # red
 
-def build_html(d: dict) -> str:
+def _build_news_html(news: list, CARD: str, GOLD: str) -> str:
+    if not news:
+        return f"""
+        <div style="padding:16px 16px 0;">
+          <div style="background:{CARD};border-radius:12px;max-width:680px;margin:0 auto;
+                      padding:20px 24px;text-align:center;">
+            <p style="margin:0;color:#555;font-size:13px;">No news headlines found for the last 24h.</p>
+          </div>
+        </div>"""
+
+    items_html = ""
+    for a in news:
+        items_html += f"""
+        <div style="border-bottom:1px solid #2a2a40;padding:14px 0;">
+          <a href="{a['link']}" style="text-decoration:none;">
+            <p style="margin:0 0 4px;font-size:14px;font-weight:600;color:#e2e8f0;line-height:1.4;">{a['title']}</p>
+          </a>
+          <p style="margin:0 0 6px;font-size:12px;color:#666;line-height:1.5;">{a['summary']}</p>
+          <span style="font-size:11px;color:{GOLD};font-weight:600;">{a['source']}</span>
+          <span style="font-size:11px;color:#444;margin-left:8px;">{a['time']}</span>
+        </div>"""
+
+    return f"""
+    <div style="padding:16px 16px 0;">
+      <div style="background:{CARD};border-radius:12px;max-width:680px;margin:0 auto;padding:20px 24px;">
+        <p style="margin:0 0 16px;font-size:13px;color:#888;text-transform:uppercase;
+                  letter-spacing:1px;font-weight:600;">&#128240; Why is BTC moving? Today's headlines</p>
+        {items_html}
+      </div>
+    </div>"""
+
+def build_html(d: dict, news: list = None) -> str:
     now_str   = datetime.utcnow().strftime("%A, %d %B %Y at %H:%M UTC")
     is_alert  = abs(d["change_24h"]) >= ALERT_THRESHOLD_PCT
     alert_tag = "🚨 BIG MOVE — " if is_alert else ""
@@ -181,6 +271,9 @@ def build_html(d: dict) -> str:
     </table>
   </div>
 
+  <!-- News Section -->
+  {_build_news_html(news or [], CARD, GOLD)}
+
   <!-- Footer -->
   <div style="text-align:center;padding:28px 20px;color:#444;font-size:12px;">
     <p style="margin:0;">Data from CoinGecko. Not financial advice.</p>
@@ -232,10 +325,16 @@ def send_email(html: str, d: dict):
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 def main():
     print(f"Bitcoin Tracker — {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}")
-    print("Fetching BTC data from CoinGecko...")
+
+    print("Fetching BTC price...")
     data = fetch_btc()
     print(f"  Price: €{data['price_eur']:,.0f} | 24h: {data['change_24h']:+.2f}%")
-    html = build_html(data)
+
+    print("Fetching news headlines...")
+    news = fetch_news()
+    print(f"  Found {len(news)} relevant articles")
+
+    html = build_html(data, news=news)
     send_email(html, data)
     print("Done!")
 
